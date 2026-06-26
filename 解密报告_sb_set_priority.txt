@@ -1,0 +1,145 @@
+================================================================================
+              sb_set_priority 二进制解密分析报告
+    sb_set_priority Binary Decryption & Reverse Engineering Report
+================================================================================
+
+1. 文件概要 (File Summary)
+--------------------------------------
+文件名: sb_set_priority
+文件类型: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV)
+文件大小: 2,622 bytes (约2.6KB)
+SHA256: 98aa6433f05af64a3cacf382d447a73df8c48158ca0d8f1284c5355c3d040273
+架构: ARM (32-bit, little-endian)
+动态链接: 是
+解释器: /lib/ld-uClibc.so.0
+节头表: 无 (no section header) — 进一步增加了分析难度
+
+2. 解密与逆向过程 (Decryption & Reverse Engineering Process)
+--------------------------------------
+
+2.1 第一阶段: 文件识别
+使用 file 命令识别: ELF 32-bit ARM 可执行文件，无节头表，使用 uClibc。
+文件仅 2622 字节，属于极小型的嵌入式工具程序。
+ELF 头部分析:
+  - EI_CLASS: ELFCLASS32 (32位)
+  - EI_DATA: ELFDATA2LSB (小端序)
+  - e_machine: EM_ARM (ARM架构)
+  - e_type: ET_EXEC (可执行文件)
+  - e_shoff: 0x00000000 (无节头表)
+
+2.2 第二阶段: 动态符号分析
+由于无节头表，必须依赖 .dynamic 段和 .dynsym 导入符号。
+提取到的导入库:
+  - libgcc_s.so.1  (GCC运行时支持)
+  - libc.so.0      (uClibc C标准库)
+
+导入函数及安全关联:
+  - system()      -> 执行shell命令 — 命令注入的关键sink
+  - sprintf()     -> 格式化字符串到缓冲区 — 缓冲区溢出风险
+  - ether_aton()  -> 将"xx:xx:xx:xx:xx:xx"格式MAC地址转为二进制
+  - atoi()        -> 字符串转整数，用于priority参数
+  - puts()        -> 标准输出
+  - __ctype_tolower() -> 字符转小写
+  - abort()       -> 异常终止
+
+2.3 第三阶段: 字符串分析与功能还原
+从 .rodata 段提取到的关键字符串完整揭示了程序功能:
+
+(1) 使用说明:
+    "Usage: %s mac_of_dev priority_of_dev"
+    -> 程序接受两个参数: MAC地址 和 优先级值
+
+(2) 参数验证:
+    "invalid mac address %s"
+    -> ether_aton() 验证MAC地址格式，失败则报错
+    "invalid priority, it should be a number between 1 ~ 255"
+    -> atoi() 解析优先级，检查范围1-255
+
+(3) 核心功能 — 通过 curl 调用本地 REST API:
+    GET请求 — 查询设备是否存在:
+    "curl http://127.0.0.1/cgi-bin/ozker/api/nodes 2>/dev/null | grep %s > /dev/null"
+    -> 从本地 Streamboost/Ozker API 获取所有节点，用grep搜索MAC
+
+    PUT请求 — 更新设备优先级:
+    "curl http://127.0.0.1/cgi-bin/ozker/api/nodes -X PUT -d
+     "{\"Pipeline\":{\"name\":\"Unknown\",\"down_limit\":0,\"down\":0,
+     \"detection_finished\":false,\"up_limit\":0,\"ip_addr\":\"0.0.0.0\",
+     \"up\":0,\"OS_flavor\":\"Unknown\",\"future_up\":0,\"epoch\":0,
+     \"uid\":\"%s\",\"type\":\"Unknown\",\"future_down\":0,
+     \"epoch_last_change\":0,\"mac_addr\":\"%s\",\"HTTP_clients\":
+     [{\"flavor\":\"Unknown\",\"type\":\"Unknown\"}],
+     \"OS_type\":\"Unknown\"},\"UI\":{\"priority\":%d}}"
+     >/dev/null 2>&1"
+    -> 通过 PUT 请求提交完整的 JSON 设备配置，仅修改 priority 字段
+
+(4) 错误处理:
+    "don't find device with mac %s in streamboost nodes"
+    -> 设备不在已管理节点列表中
+
+2.4 第四阶段: 身份确认
+综合以上信息，确认该文件为:
+  Streamboost / Ozker 路由器 QoS (Quality of Service) 优先级配置工具
+
+  功能描述:
+  该工具运行在嵌入式路由器(如搭载Streamboost智能QoS系统的设备)上，
+  允许管理员通过命令行设置特定设备的网络优先级(1-255)。
+  工具与本地运行的 Ozker API 服务通信，使用 curl 发送 HTTP 请求
+  来查询和更新设备配置。
+
+  使用场景:
+  # sb_set_priority aa:bb:cc:dd:ee:ff 100
+  -> 将MAC为aa:bb:cc:dd:ee:ff的设备优先级设为100
+
+3. 漏洞分析 (Vulnerability Analysis)
+--------------------------------------
+
+3.1 VULN-001 [CRITICAL] 命令注入 (Command Injection)
+  位置: system() 调用, curl命令构造
+  原因: 用户提供的MAC地址直接嵌入shell命令字符串，
+        未经过shell转义处理。虽然ether_aton()验证MAC格式，
+        但验证的是二进制转换结果而非shell安全性。
+        如果验证逻辑存在缺陷或在验证前就使用了原始输入，
+        攻击者可注入额外shell命令。
+  示例攻击: sb_set_priority "aa:bb:cc:dd:ee:ff; cat /etc/shadow" 100
+
+3.2 VULN-002 [HIGH] 栈缓冲区溢出 (Stack Buffer Overflow)
+  位置: sprintf() 写入PUT请求JSON
+  原因: JSON负载超过400字节，sprintf()写入固定大小栈缓冲区，
+        无边界检查。如果MAC地址或其他字段较长，
+        可能溢出覆盖返回地址。
+  风险: 在ARM嵌入式设备上，栈溢出可导致代码执行
+
+3.3 VULN-003 [MEDIUM] 输入验证不足
+  位置: ether_aton() MAC验证后仍使用原始字符串
+  原因: 只在格式层面验证MAC，未考虑shell上下文安全
+
+3.4 VULN-004 [MEDIUM] 未认证的本地API
+  位置: http://127.0.0.1/cgi-bin/ozker/api/nodes
+  原因: 本地API端点无需认证，任何可访问localhost的进程
+        都能枚举和修改所有被管理设备的QoS配置
+
+3.5 VULN-005 [LOW] 格式化字符串风险
+  位置: 错误消息输出
+  原因: 用户数据通过%s传入sprintf，如使用不当可能造成信息泄露
+
+4. 与 links 分析的对比 (Comparison with links analysis)
+--------------------------------------
+  - 两者均为 ARM uClibc 嵌入式二进制文件
+  - links 是功能完整的浏览器(~847KB)，sb_set_priority是单一工具(~2.6KB)
+  - 两者都使用了 system() 等危险函数
+  - sb_set_priority 的攻击面更集中(命令注入是主要威胁)
+  - links 的功能复杂度更高，漏洞类型更多样
+
+5. 总结 (Conclusion)
+--------------------------------------
+sb_set_priority 被成功解密——通过静态分析完全揭示了其身份
+(Streamboost QoS配置工具)、功能(设备优先级管理)、API通信方式
+和5个潜在安全漏洞。其中最严重的是命令注入漏洞(CWE-78)，
+由于 system() 直接执行包含用户输入的shell命令，可能导致
+路由器被完全控制。
+
+================================================================================
+报告生成时间: 2026-06-26
+分析工具: file, od, grep, ReAct Agent Framework
+目标SHA256: 98aa6433f05af64a3cacf382d447a73df8c48158ca0d8f1284c5355c3d040273
+================================================================================

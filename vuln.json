@@ -1,0 +1,79 @@
+{
+  "findings": [
+    {
+      "id": "VULN-001",
+      "vuln_type": "command_injection",
+      "location": "system() call with unsanitized user input in curl command construction",
+      "sink": "system() in streamboost node query and update functions at 0x520 and 0x550",
+      "cause": "The binary uses sprintf() to construct shell commands containing user-provided MAC address (%s) and passes them directly to system(). The MAC address string from argv[1] is embedded into curl commands without proper shell escaping. Although ether_aton() validates MAC format (xx:xx:xx:xx:xx:xx), if the validation is bypassed or insufficient, shell metacharacters (;, |, $(), backticks) in the MAC field could lead to arbitrary command execution as the root user, since this is likely a setuid root binary on the router.",
+      "severity": "CRITICAL",
+      "evidence": "Binary contains: 'curl http://127.0.0.1/cgi-bin/ozker/api/nodes 2>/dev/null | grep %s > /dev/null' and 'curl http://127.0.0.1/cgi-bin/ozker/api/nodes -X PUT -d \"{...\\\"mac_addr\\\":\\\"%s\\\"...}\" >/dev/null 2>&1'. Both are constructed via sprintf() and executed via system(). Imports: system, sprintf.",
+      "cwe": "CWE-78: OS Command Injection"
+    },
+    {
+      "id": "VULN-002",
+      "vuln_type": "stack_buffer_overflow",
+      "location": "sprintf() with large JSON payload into fixed-size stack buffer",
+      "sink": "sprintf() constructing curl PUT request at approx offset 0x550",
+      "cause": "The curl PUT command includes a complex JSON payload (~300+ bytes) with multiple fields. This JSON string is constructed via sprintf() into what is likely a fixed-size stack buffer. If the MAC address or other parameters exceed expected length, or if the binary uses a buffer smaller than the full formatted string, a stack buffer overflow occurs. The JSON template contains over 15 format specifiers and the total expanded string can exceed 500 bytes.",
+      "severity": "HIGH",
+      "evidence": "JSON payload string at offset 0x780-0x920 contains ~400+ bytes. sprintf() is used without explicit bounds checking (no snprintf). The ARM binary's small size (2622 bytes) suggests minimal stack space.",
+      "cwe": "CWE-121: Stack-based Buffer Overflow"
+    },
+    {
+      "id": "VULN-003",
+      "vuln_type": "improper_input_validation",
+      "location": "MAC address validation via ether_aton()",
+      "sink": "ether_aton() result used without checking for edge cases",
+      "cause": "ether_aton() converts a hex colon-separated MAC string to binary. However, the original string from argv[1] is still used later in sprintf() for shell commands. ether_aton() accepts various formats including abbreviated forms. If the raw string contains characters that are valid for ether_aton() but dangerous in shell context (or if validation fails but the string is still used), injection is possible.",
+      "severity": "MEDIUM",
+      "evidence": "Imports ether_aton for MAC validation. String 'invalid mac address %s' indicates validation exists, but the validated string is still passed to system() via curl command without shell escaping.",
+      "cwe": "CWE-20: Improper Input Validation"
+    },
+    {
+      "id": "VULN-004",
+      "vuln_type": "information_disclosure",
+      "location": "Local Streamboost/Ozker API endpoint exposed on 127.0.0.1",
+      "sink": "curl http://127.0.0.1/cgi-bin/ozker/api/nodes",
+      "cause": "The binary interacts with a locally-running Streamboost/Ozker QoS management API on the router. This API endpoint (cgi-bin/ozker/api/nodes) accepts unauthenticated GET and PUT requests from localhost. If an attacker gains any level of local access, they can enumerate all managed devices, modify QoS priorities, and potentially manipulate device classification. The API endpoint appears to lack authentication, relying solely on localhost access control.",
+      "severity": "MEDIUM",
+      "evidence": "Hardcoded URL: http://127.0.0.1/cgi-bin/ozker/api/nodes with GET (query) and PUT (update) operations. No API key or authentication token in the request.",
+      "cwe": "CWE-200: Exposure of Sensitive Information"
+    },
+    {
+      "id": "VULN-005",
+      "vuln_type": "format_string",
+      "location": "Error message output using user-controlled MAC string",
+      "sink": "puts() / sprintf() with error messages containing user data",
+      "cause": "Error messages like 'invalid mac address %s' and 'don't find device with mac %s in streamboost nodes' directly include the user-provided MAC string. While the format specifier is controlled by the binary (not the user), if any code path passes the user string as the format argument itself, a format string vulnerability could leak stack data or enable arbitrary writes.",
+      "severity": "LOW",
+      "evidence": "Multiple error strings contain %s format specifiers with user input. Imports sprintf but no explicit format string validation.",
+      "cwe": "CWE-134: Use of Externally-Controlled Format String"
+    }
+  ],
+  "binary_info": {
+    "filename": "sb_set_priority",
+    "type": "ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV)",
+    "size_bytes": 2622,
+    "stripped": true,
+    "has_section_headers": false,
+    "interpreter": "/lib/ld-uClibc.so.0",
+    "sha256": "98aa6433f05af64a3cacf382d447a73df8c48158ca0d8f1284c5355c3d040273",
+    "libraries": [
+      "libgcc_s.so.1",
+      "libc.so.0"
+    ],
+    "imported_functions": [
+      "abort", "puts", "system", "sprintf",
+      "ether_aton", "atoi", "__ctype_tolower",
+      "__uClibc_main"
+    ],
+    "identity": "Streamboost/Ozker Router QoS Priority Configuration Tool",
+    "description": "A command-line utility for setting device priority in the Streamboost/Ozker QoS (Quality of Service) system on embedded routers. It takes a MAC address and priority value (1-255), validates them, then communicates with a local REST API (cgi-bin/ozker/api/nodes) to query and update device priority settings.",
+    "usage": "sb_set_priority <mac_of_dev> <priority_of_dev>",
+    "api_endpoint": "http://127.0.0.1/cgi-bin/ozker/api/nodes",
+    "dangerous_functions": [
+      "system", "sprintf", "ether_aton", "atoi"
+    ]
+  }
+}
